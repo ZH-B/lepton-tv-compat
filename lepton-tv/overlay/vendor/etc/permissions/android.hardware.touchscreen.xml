@@ -1,0 +1,6 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!-- TV compatibility mode: no touchscreen feature. Keep faketouch so normal
+     input paths and Android's notouch resources still work. -->
+<permissions>
+    <feature name="android.hardware.faketouch" />
+</permissions>

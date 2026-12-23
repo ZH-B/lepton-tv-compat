@@ -1,0 +1,5 @@
+# Default the Lepton TV compatibility layer to gesture navigation on the
+# first boot of each app context. After that, changes made in Android
+# Settings are preserved (the script uses a marker in /data).
+on property:sys.boot_completed=1
+    exec_background -- /system/bin/sh /vendor/bin/lepton_tv_nav_default.sh

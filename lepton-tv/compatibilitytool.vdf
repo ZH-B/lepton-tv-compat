@@ -1,0 +1,13 @@
+"compatibilitytools"
+{
+  "compat_tools"
+  {
+    "lepton_tv"
+    {
+      "install_path" "."
+      "display_name" "Lepton (Android TV)"
+      "from_oslist" "android"
+      "to_oslist" "linux"
+    }
+  }
+}

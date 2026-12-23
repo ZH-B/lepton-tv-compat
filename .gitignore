@@ -1,0 +1,8 @@
+# Local/private test artifacts (not part of the published layer)
+/UURemote-TV-3.5.0.apk
+/AndroidManifest.xml
+/*.png
+/apktool-dec/
+# OS/editor noise
+.DS_Store
+*.swp

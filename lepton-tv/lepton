@@ -1,0 +1,172 @@
+#!/usr/bin/bash
+# SPDX-License-Identifier: GPL-3.0-or-later
+# Portions derived from ArmadaOS lepton-armada (GPL-2.0-or-later).
+# See NOTICE.md.
+# Lepton (Android TV) — a TV-APK compatibility layer for Armada OS.
+#
+# The stock Lepton guest declares android.hardware.touchscreen. TV-only APKs
+# often decide "am I on a TV?" with:
+#     hasSystemFeature(leanback) || hasSystemFeature(television) || !hasSystemFeature(touchscreen)
+# Hiding the touchscreen feature makes those APKs take their TV code path.
+#
+# We deliberately do NOT add android.software.leanback / type.television: the
+# phone SystemUI in the Lepton rootfs crashes when UiMode switches to TV.
+# This layer therefore targets TV APKs that use the no-touchscreen check (like
+# NetEase UU Remote TV 3.5.0).
+#
+# It also stages the APK that Steam asked for into an isolated directory, so a
+# folder containing several APKs of the same package (e.g. Downloads/uuyc*.apk
+# plus the TV APK) cannot make Lepton mount the wrong version.
+
+set -euo pipefail
+
+LEPTON_APPID=3029110
+here="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd)"
+steam_root="${HOME}/.local/share/Steam"
+data_root="${XDG_DATA_HOME:-${HOME}/.local/share}/lepton-tv"
+tool="${data_root}/tool"
+
+find_lepton() {
+    local library libraries=("${steam_root}")
+    local vdf="${steam_root}/steamapps/libraryfolders.vdf"
+    if [[ -f "${vdf}" ]]; then
+        while IFS= read -r library; do
+            libraries+=("${library}")
+        done < <(sed -n 's/^[[:space:]]*"path"[[:space:]]*"\(.*\)"[[:space:]]*$/\1/p' "${vdf}")
+    fi
+    for library in "${libraries[@]}"; do
+        library="${library}/steamapps/common/Lepton"
+        if [[ -x "${library}/lepton" && -d "${library}/images/rootfs" && -d "${library}/sysbake" ]]; then
+            printf '%s\n' "${library}"
+            return 0
+        fi
+    done
+    return 1
+}
+
+find_armada() {
+    local dir
+    for dir in \
+        /usr/share/steam/compatibilitytools.d/lepton-armada \
+        "${steam_root}/compatibilitytools.d/lepton-armada" \
+        "${HOME}/.steam/root/compatibilitytools.d/lepton-armada"; do
+        if [[ -f "${dir}/liblepton.sh" && -d "${dir}/overlay" ]]; then
+            printf '%s\n' "${dir}"
+            return 0
+        fi
+    done
+    return 1
+}
+
+if ! lepton="$(find_lepton)"; then
+    echo "lepton-tv: Steam's Lepton (app ${LEPTON_APPID}) is not installed" >&2
+    if [[ -p "${HOME}/.steam/steam.pipe" ]]; then
+        timeout 2 bash -c 'printf "steam://install/%s\n" "$1" > "$2"' _ \
+            "${LEPTON_APPID}" "${HOME}/.steam/steam.pipe" || true
+    fi
+    exit 1
+fi
+
+if ! armada="$(find_armada)"; then
+    echo "lepton-tv: Armada's Lepton launcher (lepton-armada) was not found" >&2
+    exit 1
+fi
+
+# Simultaneous first launches would otherwise build the copy on top of each other.
+mkdir -p "${data_root}"
+exec {lock}>"${data_root}/.lock"
+flock "${lock}"
+
+# Only the launcher scripts are copied; the Android image stays in Steam's install.
+stamp="${lepton} $(< "${lepton}/version.txt") $(< "${lepton}/images/version.txt") $(find "${here}" "${armada}" -type f -exec sha256sum {} + 2>/dev/null | sort | sha256sum) $(sha256sum "${lepton}/images/rootfs/vendor/etc/permissions/handheld_core_hardware.xml" 2>/dev/null | awk '{print $1}')"
+if [[ "$(cat "${tool}/.stamp" 2>/dev/null || true)" != "${stamp}" ]]; then
+    rm -rf "${tool}.new"
+    mkdir -p "${tool}.new/images"
+    cp -a "${lepton}/lepton" "${lepton}/liblepton" "${lepton}/version.txt" "${tool}.new/"
+    cp -a "${lepton}/images/rootfs_overlay" "${lepton}/images/version.txt" "${tool}.new/images/"
+    ln -s "${lepton}/images/rootfs" "${tool}.new/images/rootfs"
+    ln -s "${lepton}/sysbake" "${lepton}/sysbake.xattrs" "${tool}.new/"
+    # Armada's guest overlay, then our TV-only overlay on top.
+    cp -a "${armada}/overlay/." "${tool}.new/images/rootfs_overlay/"
+    cp -a "${here}/overlay/." "${tool}.new/images/rootfs_overlay/"
+    # Lepton 3.3.x's hwcomposer tracks lepton.active_app_id. The prebuilt
+    # hwcomposer/adapter shipped in Armada's overlay predate that and no longer
+    # produce a host window, leaving Steam on its launching spinner. Use the
+    # newer pair from Valve's rootfs instead.
+    rm -f "${tool}.new/images/rootfs_overlay/vendor/lib64/hw/hwcomposer.waydroid.so" \
+          "${tool}.new/images/rootfs_overlay/vendor/lib64/libhwc2on1adapter.so"
+    # lepton sources liblepton/liblepton.sh; armada's takes that name and loads Valve's.
+    mv "${tool}.new/liblepton/liblepton.sh" "${tool}.new/liblepton/liblepton.valve.sh"
+    cp "${armada}/liblepton.sh" "${tool}.new/liblepton/liblepton.sh"
+    # Keep Armada's guest patches (same steps as lepton-armada's wrapper).
+    guest=("${tool}.new/images/rootfs_overlay/system/bin/cmd" "${tool}.new/images/rootfs_overlay/vendor/bin/fix_obb_symlink.sh")
+    sed -E -i 's#(\$\((pm|cmd_real package) path [^|)]*[^|) ])( *)#\1 | grep "/base.apk$" | head -n 1\3#' "${guest[@]}" || true
+    sed -i '\#^ *mv "${APP_PATH}"/\* /data/steam_app/#i\    find /data/steam_app -maxdepth 1 -type f -name '"'*.apk'"' -delete' "${guest[0]}" || true
+    # Hide android.hardware.touchscreen. Our overlay replaces the standalone
+    # touchscreen XML with faketouch-only; handheld_core_hardware.xml also lists
+    # the feature, so regenerate it from the installed rootfs without that line.
+    tv_perm_dir="${tool}.new/images/rootfs_overlay/vendor/etc/permissions"
+    mkdir -p "${tv_perm_dir}"
+    sed '\#<feature name="android.hardware.touchscreen" />#d' \
+        "${lepton}/images/rootfs/vendor/etc/permissions/handheld_core_hardware.xml" \
+        > "${tv_perm_dir}/handheld_core_hardware.xml"
+    printf '%s\n' "${stamp}" > "${tool}.new/.stamp"
+    rm -rf "${tool}"
+    mv "${tool}.new" "${tool}"
+fi
+exec {lock}>&-
+
+if [[ -z "${ARMADA_EXT_WAYLAND_DISPLAY+set}" && -S "${XDG_RUNTIME_DIR}/gamescope-secondary" ]]; then
+    export ARMADA_EXT_WAYLAND_DISPLAY=gamescope-secondary
+fi
+
+# Stage the exact APK requested by Steam, in isolation from sibling APKs that
+# may share its package name. Content-addressed directories are read-only after
+# creation, so repeat launches don't copy or race.
+args=("$@")
+apk_index=-1
+for ((i = 0; i < ${#args[@]}; i++)); do
+    if [[ "${args[$i]}" == *.apk && -f "${args[$i]}" ]]; then
+        apk_index=$i
+    fi
+done
+
+if (( apk_index >= 0 )); then
+    src="${args[$apk_index]}"
+    src_real="$(realpath -e -- "${src}")"
+    if [[ "${src_real}" != "${data_root}/apk-stage/"* ]]; then
+        src_dir="$(dirname -- "${src_real}")"
+        base_name="$(basename -- "${src_real}")"
+        if [[ "${base_name}" == "base.apk" && -f "${src_dir}/.armada-apks" ]]; then
+            # A split APK set lives in its own directory and must keep its
+            # base.apk + side-by-side split layout. Leave it untouched.
+            :
+        else
+            stage_root="${data_root}/apk-stage"
+            mkdir -p "${stage_root}"
+            # Key on both the file name and contents. One stage directory then
+            # contains exactly one .apk, so Lepton cannot pick a sibling APK
+            # that happens to share the same package name.
+            key="$({ printf '%s\n' "${base_name}"; sha256sum -- "${src_real}"; } | sha256sum | awk '{print $1}')"
+            stage="${stage_root}/${key}"
+            # Never stage as "base.apk": Armada's generated guest `cmd` deletes
+            # regular top-level .apk files in /data/steam_app before mounting,
+            # which would remove our only APK. A different name makes Lepton
+            # bind-mount it at /data/steam_app/base.apk as a separate mountpoint.
+            stage_name="${base_name}"
+            if [[ "${stage_name}" == "base.apk" ]]; then
+                stage_name="app-${key:0:12}.apk"
+            fi
+            stage_apk="${stage}/${stage_name}"
+            if [[ ! -f "${stage_apk}" ]] || [[ "$(sha256sum -- "${stage_apk}" | awk '{print $1}')" != "$(sha256sum -- "${src_real}" | awk '{print $1}')" ]]; then
+                mkdir -p "${stage}"
+                tmp_apk="${stage}/.${stage_name}.tmp.$$"
+                cp -f -- "${src_real}" "${tmp_apk}"
+                mv -f -- "${tmp_apk}" "${stage_apk}"
+            fi
+            args[$apk_index]="${stage_apk}"
+        fi
+    fi
+fi
+
+exec "${tool}/lepton" "${args[@]}"
